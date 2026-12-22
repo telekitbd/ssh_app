@@ -238,6 +238,8 @@ class _FilesState extends State<FilesTab> {
   List<SftpName> items = [];
   bool busy = true;
   String? error;
+  String? progress;
+  static const wait = Duration(seconds: 30);
 
   @override
   void initState() {
@@ -258,44 +260,101 @@ class _FilesState extends State<FilesTab> {
         sftp = c;
       }
       await action();
-      final list = await sftp!.listdir(path);
+      final list = await sftp!.listdir(path).timeout(wait);
       list.removeWhere((f) => f.filename == '.' || f.filename == '..');
       list.sort((a, b) {
         if (a.attr.isDirectory != b.attr.isDirectory) return a.attr.isDirectory ? -1 : 1;
         return a.filename.compareTo(b.filename);
       });
       items = list;
+    } on TimeoutException {
+      sftp?.close();
+      sftp = null; // next refresh opens a new SFTP channel
+      error = 'Server theke 30 second e kono sara nei. Refresh chapun.';
     } catch (e) {
       error = '$e';
     }
+    progress = null;
     if (mounted) setState(() => busy = false);
   }
 
-  Future<void> download(String name) => run(() async {
-        final f = await sftp!.open(join(name));
-        final Uint8List bytes;
-        try {
-          bytes = await f.readBytes();
-        } finally {
-          await f.close();
+  Future<Uint8List> read(String name, int total) async {
+    final f = await sftp!.open(join(name)).timeout(wait);
+    try {
+      final data = BytesBuilder(copy: false);
+      await for (final chunk in f.read().timeout(wait)) {
+        data.add(chunk);
+        if (mounted) {
+          setState(() => progress = '$name: ${size(data.length)} / ${size(total)}');
         }
+      }
+      return data.takeBytes();
+    } finally {
+      unawaited(f.close().catchError((_) {}));
+    }
+  }
+
+  Future<void> write(String name, Uint8List bytes) async {
+    final f = await sftp!
+        .open(join(name), mode: SftpFileOpenMode.create | SftpFileOpenMode.truncate | SftpFileOpenMode.write)
+        .timeout(wait);
+    try {
+      await f.writeBytes(bytes);
+    } finally {
+      await f.close();
+    }
+  }
+
+  Future<void> download(String name, int total) => run(() async {
+        final bytes = await read(name, total);
         await FilePicker.platform.saveFile(fileName: name, bytes: bytes);
       });
+
+  Future<void> openFile(String name, int total) async {
+    final image = ['jpg', 'jpeg', 'png', 'gif', 'webp'].contains(name.split('.').last.toLowerCase());
+    if (total > (image ? 10 : 1) * 1048576) {
+      setState(() => error = 'File ti app e kholar jonno boro. Download korun.');
+      return;
+    }
+    Uint8List? bytes;
+    await run(() async => bytes = await read(name, total));
+    if (bytes == null || !mounted) return;
+    String? text;
+    if (!image) {
+      try {
+        text = utf8.decode(bytes!);
+      } on FormatException {
+        setState(() => error = 'Eta text file na. Download korun.');
+        return;
+      }
+    }
+    final edited = await Navigator.push<String>(
+        context, MaterialPageRoute(builder: (_) => ViewPage(name, bytes!, text)));
+    if (edited != null) {
+      await run(() => write(name, Uint8List.fromList(utf8.encode(edited))));
+    }
+  }
+
+  Future<void> choose(String name, int total) async {
+    final action = await showModalBottomSheet<String>(
+        context: context,
+        builder: (c) => SafeArea(
+              child: Column(mainAxisSize: MainAxisSize.min, children: [
+                ListTile(title: Text(name)),
+                ListTile(leading: const Icon(Icons.edit_document), title: const Text('Open / Edit'), onTap: () => Navigator.pop(c, 'open')),
+                ListTile(leading: const Icon(Icons.download), title: const Text('Download'), onTap: () => Navigator.pop(c, 'save')),
+              ]),
+            ));
+    if (action == 'open') await openFile(name, total);
+    if (action == 'save') await download(name, total);
+  }
 
   Future<void> upload() async {
     final r = await FilePicker.platform.pickFiles(withData: true);
     if (r == null) return;
     final file = r.files.single;
     if (items.any((i) => i.filename == file.name) && !await confirm('Overwrite ${file.name}?')) return;
-    await run(() async {
-      final f = await sftp!.open(join(file.name),
-          mode: SftpFileOpenMode.create | SftpFileOpenMode.truncate | SftpFileOpenMode.write);
-      try {
-        await f.writeBytes(file.bytes!);
-      } finally {
-        await f.close();
-      }
-    });
+    await run(() => write(file.name, file.bytes!));
   }
 
   Future<void> newFolder() async {
@@ -361,6 +420,7 @@ class _FilesState extends State<FilesTab> {
           ]),
         ),
         if (busy) const LinearProgressIndicator(),
+        if (progress != null) Padding(padding: const EdgeInsets.all(8), child: Text(progress!)),
         if (error != null)
           Container(
               width: double.infinity,
@@ -382,7 +442,7 @@ class _FilesState extends State<FilesTab> {
                           path = join(f.filename);
                           run(() async {});
                         } else {
-                          download(f.filename);
+                          choose(f.filename, f.attr.size ?? 0);
                         }
                       },
                 onLongPress: busy
@@ -397,4 +457,37 @@ class _FilesState extends State<FilesTab> {
           ]),
         ),
       ]);
+}
+
+class ViewPage extends StatefulWidget {
+  final String name;
+  final Uint8List bytes;
+  final String? text; // null means image
+  const ViewPage(this.name, this.bytes, this.text, {super.key});
+  @override
+  State<ViewPage> createState() => _ViewState();
+}
+
+class _ViewState extends State<ViewPage> {
+  late final controller = TextEditingController(text: widget.text);
+
+  @override
+  Widget build(BuildContext context) => Scaffold(
+        appBar: AppBar(title: Text(widget.name), actions: [
+          if (widget.text != null)
+            IconButton(
+                icon: const Icon(Icons.save),
+                onPressed: () => Navigator.pop(context, controller.text)),
+        ]),
+        body: widget.text == null
+            ? Center(child: InteractiveViewer(child: Image.memory(widget.bytes)))
+            : TextField(
+                controller: controller,
+                expands: true,
+                maxLines: null,
+                autocorrect: false,
+                enableSuggestions: false,
+                style: const TextStyle(fontFamily: 'monospace', fontSize: 13),
+                decoration: const InputDecoration(filled: false, border: InputBorder.none, contentPadding: EdgeInsets.all(12))),
+      );
 }
