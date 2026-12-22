@@ -29,8 +29,8 @@ jobs:
           grep -E 'icon|label' $M
       - run: flutter pub get
       - run: sed -i -E 's/(compileSdk(Version)?)([ =]+)[0-9]+/\1\336/' "${PUB_CACHE:-$HOME/.pub-cache}"/hosted/pub.dev/file_picker-*/android/build.gradle
-      - run: flutter build apk --release
+      - run: flutter build apk --release --split-per-abi
       - uses: actions/upload-artifact@v4
         with:
           name: ssh-app-apk
-          path: build/app/outputs/flutter-apk/app-release.apk
+          path: build/app/outputs/flutter-apk/app-*-release.apk

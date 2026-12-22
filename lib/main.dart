@@ -237,14 +237,12 @@ class _FilesState extends State<FilesTab> {
   String path = '.';
   List<SftpName> items = [];
   bool busy = true;
+  String? error;
 
   @override
   void initState() {
     super.initState();
-    run(() async {
-      sftp = await widget.client.sftp();
-      path = await sftp!.absolute('.');
-    });
+    run(() async {});
   }
 
   String join(String name) => path.endsWith('/') ? '$path$name' : '$path/$name';
@@ -252,7 +250,13 @@ class _FilesState extends State<FilesTab> {
   // Runs an action, then refreshes the list.
   Future<void> run(Future<void> Function() action) async {
     setState(() => busy = true);
+    error = null;
     try {
+      if (sftp == null) {
+        final c = await widget.client.sftp().timeout(const Duration(seconds: 20));
+        path = await c.absolute('.');
+        sftp = c;
+      }
       await action();
       final list = await sftp!.listdir(path);
       list.removeWhere((f) => f.filename == '.' || f.filename == '..');
@@ -262,7 +266,7 @@ class _FilesState extends State<FilesTab> {
       });
       items = list;
     } catch (e) {
-      if (mounted) ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text('$e')));
+      error = '$e';
     }
     if (mounted) setState(() => busy = false);
   }
@@ -357,6 +361,12 @@ class _FilesState extends State<FilesTab> {
           ]),
         ),
         if (busy) const LinearProgressIndicator(),
+        if (error != null)
+          Container(
+              width: double.infinity,
+              color: Theme.of(context).colorScheme.errorContainer,
+              padding: const EdgeInsets.all(12),
+              child: SelectableText('Error: $error')),
         Expanded(
           child: ListView(children: [
             for (final f in items)
