@@ -12,7 +12,23 @@ jobs:
       - run: flutter create --platforms=android .
       - run: rm -rf test
       - run: sed -i 's|<application|<uses-permission android:name="android.permission.INTERNET"/>\n    <application|' android/app/src/main/AndroidManifest.xml
+      - name: App icon and name
+        run: |
+          mkdir -p android/app/src/main/res/drawable
+          cat > android/app/src/main/res/drawable/app_icon.xml <<'XML'
+          <vector xmlns:android="http://schemas.android.com/apk/res/android"
+              android:width="108dp" android:height="108dp"
+              android:viewportWidth="108" android:viewportHeight="108">
+              <path android:fillColor="#00695C" android:pathData="M24,6h60a18,18 0,0 1,18 18v60a18,18 0,0 1,-18 18h-60a18,18 0,0 1,-18 -18v-60a18,18 0,0 1,18 -18z"/>
+              <path android:strokeColor="#FFFFFF" android:strokeWidth="8" android:strokeLineCap="round" android:strokeLineJoin="round" android:pathData="M30,36L50,54L30,72"/>
+              <path android:strokeColor="#FFFFFF" android:strokeWidth="8" android:strokeLineCap="round" android:pathData="M58,74H80"/>
+          </vector>
+          XML
+          M=android/app/src/main/AndroidManifest.xml
+          sed -i 's|@mipmap/ic_launcher|@drawable/app_icon|; s|android:label="[^"]*"|android:label="SSH App"|' $M
+          grep -E 'icon|label' $M
       - run: flutter pub get
+      - run: sed -i -E 's/(compileSdk(Version)?)([ =]+)[0-9]+/\1\336/' "${PUB_CACHE:-$HOME/.pub-cache}"/hosted/pub.dev/file_picker-*/android/build.gradle
       - run: flutter build apk --release
       - uses: actions/upload-artifact@v4
         with:

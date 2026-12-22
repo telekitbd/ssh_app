@@ -9,7 +9,13 @@ import 'package:xterm/xterm.dart';
 
 void main() => runApp(MaterialApp(
     title: 'SSH App',
-    theme: ThemeData(colorSchemeSeed: Colors.teal, brightness: Brightness.dark),
+    debugShowCheckedModeBanner: false,
+    theme: ThemeData(
+        colorSchemeSeed: Colors.teal,
+        brightness: Brightness.dark,
+        inputDecorationTheme: InputDecorationTheme(
+            filled: true,
+            border: OutlineInputBorder(borderRadius: BorderRadius.circular(12)))),
     home: const LoginPage()));
 
 class LoginPage extends StatefulWidget {
@@ -22,6 +28,7 @@ class _LoginState extends State<LoginPage> {
   final host = TextEditingController(), port = TextEditingController(text: '22');
   final user = TextEditingController(), pass = TextEditingController();
   bool busy = false;
+  bool hide = true;
 
   @override
   void initState() {
@@ -80,17 +87,47 @@ class _LoginState extends State<LoginPage> {
     }
   }
 
+  Widget field(TextEditingController c, String label, IconData icon,
+          {bool secret = false, Widget? suffix, TextInputType? type}) =>
+      Padding(
+        padding: const EdgeInsets.only(bottom: 12),
+        child: TextField(
+            controller: c,
+            obscureText: secret,
+            keyboardType: type,
+            autocorrect: false,
+            enableSuggestions: false,
+            decoration: InputDecoration(labelText: label, prefixIcon: Icon(icon), suffixIcon: suffix)),
+      );
+
   @override
   Widget build(BuildContext context) => Scaffold(
-        appBar: AppBar(title: const Text('Connect')),
-        body: ListView(padding: const EdgeInsets.all(16), children: [
-          TextField(controller: host, decoration: const InputDecoration(labelText: 'Host / IP'), autocorrect: false),
-          TextField(controller: port, decoration: const InputDecoration(labelText: 'Port'), keyboardType: TextInputType.number),
-          TextField(controller: user, decoration: const InputDecoration(labelText: 'Username'), autocorrect: false),
-          TextField(controller: pass, decoration: const InputDecoration(labelText: 'Password'), obscureText: true),
-          const SizedBox(height: 20),
-          FilledButton(onPressed: busy ? null : connect, child: Text(busy ? 'Connecting...' : 'Connect')),
-        ]),
+        body: SafeArea(
+          child: ListView(padding: const EdgeInsets.all(20), children: [
+            const SizedBox(height: 24),
+            Icon(Icons.terminal, size: 72, color: Theme.of(context).colorScheme.primary),
+            const SizedBox(height: 8),
+            Text('SSH App', textAlign: TextAlign.center, style: Theme.of(context).textTheme.headlineMedium),
+            const Text('Terminal + File manager', textAlign: TextAlign.center),
+            const SizedBox(height: 28),
+            field(host, 'Host / IP', Icons.dns),
+            field(port, 'Port', Icons.numbers, type: TextInputType.number),
+            field(user, 'Username', Icons.person),
+            field(pass, 'Password', Icons.lock,
+                secret: hide,
+                suffix: IconButton(
+                    icon: Icon(hide ? Icons.visibility : Icons.visibility_off),
+                    onPressed: () => setState(() => hide = !hide))),
+            const SizedBox(height: 8),
+            FilledButton.icon(
+                onPressed: busy ? null : connect,
+                style: FilledButton.styleFrom(minimumSize: const Size.fromHeight(52)),
+                icon: busy
+                    ? const SizedBox(width: 18, height: 18, child: CircularProgressIndicator(strokeWidth: 2))
+                    : const Icon(Icons.login),
+                label: Text(busy ? 'Connecting...' : 'Connect')),
+          ]),
+        ),
       );
 }
 
@@ -105,7 +142,12 @@ class _HomeState extends State<HomePage> {
   int tab = 0;
   @override
   Widget build(BuildContext context) => Scaffold(
-        appBar: AppBar(title: Text(tab == 0 ? 'Terminal' : 'Files')),
+        appBar: AppBar(title: Text(tab == 0 ? 'Terminal' : 'Files'), actions: [
+          IconButton(
+              icon: const Icon(Icons.logout),
+              tooltip: 'Disconnect',
+              onPressed: () => Navigator.pop(context)),
+        ]),
         body: IndexedStack(index: tab, children: [TerminalTab(widget.client), FilesTab(widget.client)]),
         bottomNavigationBar: NavigationBar(
           selectedIndex: tab,
@@ -159,7 +201,10 @@ class _TermState extends State<TerminalTab> {
     super.dispose();
   }
 
-  Widget key(String label, VoidCallback f) => TextButton(onPressed: f, child: Text(label));
+  Widget key(String label, VoidCallback f) => Padding(
+        padding: const EdgeInsets.symmetric(horizontal: 3, vertical: 6),
+        child: FilledButton.tonal(onPressed: f, child: Text(label)),
+      );
 
   @override
   Widget build(BuildContext context) => Column(children: [
@@ -249,6 +294,40 @@ class _FilesState extends State<FilesTab> {
     });
   }
 
+  Future<void> newFolder() async {
+    final name = TextEditingController();
+    final ok = await showDialog<bool>(
+        context: context,
+        builder: (c) => AlertDialog(
+              title: const Text('New folder'),
+              content: TextField(controller: name, autofocus: true),
+              actions: [
+                TextButton(onPressed: () => Navigator.pop(c, false), child: const Text('Cancel')),
+                TextButton(onPressed: () => Navigator.pop(c, true), child: const Text('Create')),
+              ],
+            ));
+    if (ok == true && name.text.trim().isNotEmpty) {
+      await run(() => sftp!.mkdir(join(name.text.trim())));
+    }
+  }
+
+  IconData iconFor(String name) {
+    final ext = name.split('.').last.toLowerCase();
+    if (['jpg', 'jpeg', 'png', 'gif', 'webp'].contains(ext)) return Icons.image;
+    if (['zip', 'gz', 'tar', 'rar', '7z'].contains(ext)) return Icons.archive;
+    if (['mp4', 'mkv', 'mov'].contains(ext)) return Icons.movie;
+    if (['mp3', 'wav'].contains(ext)) return Icons.music_note;
+    if (['sh', 'py', 'js', 'php', 'dart', 'html', 'json', 'yml'].contains(ext)) return Icons.code;
+    if (ext == 'pdf') return Icons.picture_as_pdf;
+    return Icons.insert_drive_file;
+  }
+
+  String size(int b) {
+    if (b < 1024) return '$b B';
+    if (b < 1048576) return '${(b / 1024).toStringAsFixed(1)} KB';
+    return '${(b / 1048576).toStringAsFixed(1)} MB';
+  }
+
   Future<bool> confirm(String msg) async =>
       await showDialog<bool>(
           context: context,
@@ -271,16 +350,21 @@ class _FilesState extends State<FilesTab> {
                       run(() async {});
                     }),
           title: Text(path),
-          trailing: IconButton(icon: const Icon(Icons.upload), onPressed: busy ? null : upload),
+          trailing: Row(mainAxisSize: MainAxisSize.min, children: [
+            IconButton(icon: const Icon(Icons.refresh), tooltip: 'Refresh', onPressed: busy ? null : () => run(() async {})),
+            IconButton(icon: const Icon(Icons.create_new_folder), tooltip: 'New folder', onPressed: busy ? null : newFolder),
+            IconButton(icon: const Icon(Icons.upload_file), tooltip: 'Upload', onPressed: busy ? null : upload),
+          ]),
         ),
         if (busy) const LinearProgressIndicator(),
         Expanded(
           child: ListView(children: [
             for (final f in items)
               ListTile(
-                leading: Icon(f.attr.isDirectory ? Icons.folder : Icons.insert_drive_file),
+                leading: Icon(f.attr.isDirectory ? Icons.folder : iconFor(f.filename),
+                    color: f.attr.isDirectory ? Colors.amber : Colors.teal.shade200),
                 title: Text(f.filename),
-                subtitle: f.attr.isDirectory ? null : Text('${f.attr.size ?? 0} bytes'),
+                subtitle: f.attr.isDirectory ? null : Text(size(f.attr.size ?? 0)),
                 onTap: busy
                     ? null
                     : () {
