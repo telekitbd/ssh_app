@@ -4,6 +4,7 @@ import 'dart:typed_data';
 import 'package:dartssh2/dartssh2.dart';
 import 'package:file_picker/file_picker.dart';
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:xterm/xterm.dart';
 
@@ -170,11 +171,68 @@ class TerminalTab extends StatefulWidget {
 class _TermState extends State<TerminalTab> {
   final terminal = Terminal(maxLines: 5000);
   SSHSession? session;
+  final selection = TerminalController();
+  double font = 13;
+  final fingers = <int, Offset>{};
+  double? pinchStart;
+  double pinchFont = 13;
 
   @override
   void initState() {
     super.initState();
+    SharedPreferences.getInstance().then((p) {
+      if (mounted) setState(() => font = p.getDouble('font') ?? 13);
+    });
     start();
+  }
+
+  void zoom(double value) => setState(() => font = value.clamp(6.0, 30.0));
+
+  Future<void> saveFont() async => (await SharedPreferences.getInstance()).setDouble('font', font);
+
+  // Raw pointers, so pinch does not fight with the terminal's scroll and select gestures.
+  double spread() => (fingers.values.first - fingers.values.last).distance;
+
+  void fingerDown(PointerDownEvent e) {
+    fingers[e.pointer] = e.position;
+    if (fingers.length == 2) {
+      pinchStart = spread();
+      pinchFont = font;
+    }
+  }
+
+  void fingerMove(PointerMoveEvent e) {
+    fingers[e.pointer] = e.position;
+    final start = pinchStart;
+    if (fingers.length == 2 && start != null && start > 0) zoom(pinchFont * spread() / start);
+  }
+
+  void fingerUp(PointerEvent e) {
+    fingers.remove(e.pointer);
+    if (pinchStart != null && fingers.length < 2) {
+      pinchStart = null;
+      saveFont();
+    }
+  }
+
+  void toast(String msg) => ScaffoldMessenger.of(context)
+      .showSnackBar(SnackBar(content: Text(msg), duration: const Duration(seconds: 1)));
+
+  Future<void> copy() async {
+    final range = selection.selection;
+    if (range == null) {
+      toast('Age text e long press kore select korun');
+      return;
+    }
+    await Clipboard.setData(ClipboardData(text: terminal.buffer.getText(range)));
+    selection.clearSelection();
+    if (mounted) toast('Copied');
+  }
+
+  Future<void> paste() async {
+    final data = await Clipboard.getData(Clipboard.kTextPlain);
+    final text = data?.text;
+    if (text != null && text.isNotEmpty) terminal.paste(text);
   }
 
   Future<void> start() async {
@@ -188,6 +246,8 @@ class _TermState extends State<TerminalTab> {
       for (final stream in [s.stdout, s.stderr]) {
         stream.cast<List<int>>().transform(const Utf8Decoder(allowMalformed: true)).listen(terminal.write);
       }
+      // Hide the login banner: clear screen and scrollback once the shell is ready.
+      s.write(utf8.encode(" printf '\\033[H\\033[2J\\033[3J'\n"));
       await s.done;
       terminal.write('\r\n[session closed]\r\n');
     } catch (e) {
@@ -198,6 +258,7 @@ class _TermState extends State<TerminalTab> {
   @override
   void dispose() {
     session?.close();
+    selection.dispose();
     super.dispose();
   }
 
@@ -208,10 +269,28 @@ class _TermState extends State<TerminalTab> {
 
   @override
   Widget build(BuildContext context) => Column(children: [
-        Expanded(child: TerminalView(terminal)),
+        Expanded(
+          child: Listener(
+            onPointerDown: fingerDown,
+            onPointerMove: fingerMove,
+            onPointerUp: fingerUp,
+            onPointerCancel: fingerUp,
+            child: TerminalView(terminal, controller: selection, textStyle: TerminalStyle(fontSize: font)),
+          ),
+        ),
         SingleChildScrollView(
           scrollDirection: Axis.horizontal,
           child: Row(children: [
+            key('Copy', copy),
+            key('Paste', paste),
+            key('A−', () {
+              zoom(font - 1);
+              saveFont();
+            }),
+            key('A+', () {
+              zoom(font + 1);
+              saveFont();
+            }),
             key('ESC', () => terminal.keyInput(TerminalKey.escape)),
             key('TAB', () => terminal.keyInput(TerminalKey.tab)),
             key('Ctrl+C', () => terminal.textInput('\x03')),
