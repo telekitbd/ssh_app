@@ -8,6 +8,9 @@ import 'package:flutter/services.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:xterm/xterm.dart';
 
+// Android side: keeps the session alive while the app is in the background.
+const background = MethodChannel('ssh_app/bg');
+
 void main() => runApp(MaterialApp(
     title: 'SSH App',
     debugShowCheckedModeBanner: false,
@@ -141,9 +144,28 @@ class HomePage extends StatefulWidget {
 
 class _HomeState extends State<HomePage> {
   int tab = 0;
+
   @override
-  Widget build(BuildContext context) => Scaffold(
-        appBar: AppBar(title: Text(tab == 0 ? 'Terminal' : 'Files'), actions: [
+  void initState() {
+    super.initState();
+    background.invokeMethod('start');
+  }
+
+  @override
+  void dispose() {
+    background.invokeMethod('stop');
+    super.dispose();
+  }
+
+  // Back button minimizes the app; only the logout button disconnects.
+  @override
+  Widget build(BuildContext context) => PopScope(
+      canPop: false,
+      onPopInvokedWithResult: (didPop, result) {
+        if (!didPop) background.invokeMethod('back');
+      },
+      child: Scaffold(
+        appBar: AppBar(automaticallyImplyLeading: false, title: Text(tab == 0 ? 'Terminal' : 'Files'), actions: [
           IconButton(
               icon: const Icon(Icons.logout),
               tooltip: 'Disconnect',
@@ -158,7 +180,7 @@ class _HomeState extends State<HomePage> {
             NavigationDestination(icon: Icon(Icons.folder), label: 'Files'),
           ],
         ),
-      );
+      ));
 }
 
 class TerminalTab extends StatefulWidget {
@@ -218,13 +240,17 @@ class _TermState extends State<TerminalTab> {
   void toast(String msg) => ScaffoldMessenger.of(context)
       .showSnackBar(SnackBar(content: Text(msg), duration: const Duration(seconds: 1)));
 
+  // Copies the highlighted text. With nothing highlighted, opens all the
+  // terminal text on a page with the normal Android selection handles.
   Future<void> copy() async {
     final range = selection.selection;
-    if (range == null) {
-      toast('Age text e long press kore select korun');
+    final picked = range == null ? '' : terminal.buffer.getText(range);
+    if (picked.trim().isEmpty) {
+      final all = terminal.buffer.getText().trimRight();
+      await Navigator.push(context, MaterialPageRoute(builder: (_) => SelectPage(all)));
       return;
     }
-    await Clipboard.setData(ClipboardData(text: terminal.buffer.getText(range)));
+    await Clipboard.setData(ClipboardData(text: picked));
     selection.clearSelection();
     if (mounted) toast('Copied');
   }
@@ -612,5 +638,30 @@ class _ViewState extends State<ViewPage> {
                 enableSuggestions: false,
                 style: const TextStyle(fontFamily: 'monospace', fontSize: 13),
                 decoration: const InputDecoration(filled: false, border: InputBorder.none, contentPadding: EdgeInsets.all(12))),
+      );
+}
+
+class SelectPage extends StatelessWidget {
+  final String text;
+  const SelectPage(this.text, {super.key});
+
+  @override
+  Widget build(BuildContext context) => Scaffold(
+        appBar: AppBar(title: const Text('Select text'), actions: [
+          IconButton(
+              icon: const Icon(Icons.copy_all),
+              tooltip: 'Copy all',
+              onPressed: () async {
+                await Clipboard.setData(ClipboardData(text: text));
+                if (context.mounted) Navigator.pop(context);
+              }),
+        ]),
+        body: SingleChildScrollView(
+          reverse: true, // start at the newest output
+          padding: const EdgeInsets.all(12),
+          child: SizedBox(
+              width: double.infinity,
+              child: SelectableText(text, style: const TextStyle(fontFamily: 'monospace', fontSize: 13))),
+        ),
       );
 }
