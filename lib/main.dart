@@ -225,6 +225,57 @@ class _TermState extends State<TerminalTab> {
       ]);
 }
 
+// File manager over plain shell commands, so the server does not need SFTP
+// (Dropbear / OpenWrt routers usually have no sftp-server).
+class Entry {
+  final String filename;
+  final bool isDirectory;
+  final int size;
+  Entry(this.filename, this.isDirectory, this.size);
+}
+
+String quote(String s) => "'${s.replaceAll("'", "'\\''")}'";
+
+const listScript = r"""for f in * .[!.]* ..?*; do
+[ -e "$f" ] || [ -L "$f" ] || continue
+if [ -d "$f" ]; then printf 'd\t0\t%s\0' "$f"
+else printf 'f\t%s\t%s\0' "$(ls -ldnL "./$f" 2>/dev/null | awk '{print $5}')" "$f"; fi
+done""";
+
+Future<Uint8List> sh(SSHClient client, String command,
+    {Uint8List? input, void Function(int)? onData}) async {
+  const idle = Duration(seconds: 30);
+  final session = await client.execute(command).timeout(idle);
+  try {
+    final out = BytesBuilder(copy: false), err = BytesBuilder(copy: false);
+    final outDone = session.stdout.timeout(input == null ? idle : const Duration(minutes: 10)).forEach((d) {
+      out.add(d);
+      onData?.call(out.length);
+    });
+    final errDone = session.stderr.forEach(err.add);
+    Future<void> send() async {
+      if (input != null) {
+        await session.stdin.addStream(Stream.fromIterable([
+          for (var i = 0; i < input.length; i += 16384)
+            Uint8List.sublistView(input, i, i + 16384 < input.length ? i + 16384 : input.length)
+        ]));
+      }
+      await session.stdin.close();
+    }
+
+    await Future.wait([send(), outDone, errDone]);
+    await session.done.timeout(idle);
+    final code = session.exitCode;
+    if (code != null && code != 0) {
+      final msg = utf8.decode(err.takeBytes(), allowMalformed: true).trim();
+      throw msg.isEmpty ? 'Command failed (exit $code)' : msg;
+    }
+    return out.takeBytes();
+  } finally {
+    session.close();
+  }
+}
+
 class FilesTab extends StatefulWidget {
   final SSHClient client;
   const FilesTab(this.client, {super.key});
@@ -233,13 +284,11 @@ class FilesTab extends StatefulWidget {
 }
 
 class _FilesState extends State<FilesTab> {
-  SftpClient? sftp;
   String path = '.';
-  List<SftpName> items = [];
+  List<Entry> items = [];
   bool busy = true;
   String? error;
   String? progress;
-  static const wait = Duration(seconds: 30);
 
   @override
   void initState() {
@@ -254,22 +303,30 @@ class _FilesState extends State<FilesTab> {
     setState(() => busy = true);
     error = null;
     try {
-      if (sftp == null) {
-        final c = await widget.client.sftp().timeout(const Duration(seconds: 20));
-        path = await c.absolute('.');
-        sftp = c;
+      if (path == '.') {
+        path = utf8.decode(await sh(widget.client, 'pwd'), allowMalformed: true).trim();
       }
-      await action();
-      final list = await sftp!.listdir(path).timeout(wait);
-      list.removeWhere((f) => f.filename == '.' || f.filename == '..');
+      // A failed action must not stop the list from refreshing.
+      try {
+        await action();
+      } on TimeoutException {
+        rethrow;
+      } catch (e) {
+        error = '$e';
+      }
+      final raw = await sh(widget.client, 'cd ${quote(path)} || exit 1\n$listScript');
+      final list = <Entry>[];
+      for (final line in utf8.decode(raw, allowMalformed: true).split('\x00')) {
+        final parts = line.split('\t');
+        if (parts.length < 3) continue;
+        list.add(Entry(parts.sublist(2).join('\t'), parts[0] == 'd', int.tryParse(parts[1]) ?? 0));
+      }
       list.sort((a, b) {
-        if (a.attr.isDirectory != b.attr.isDirectory) return a.attr.isDirectory ? -1 : 1;
+        if (a.isDirectory != b.isDirectory) return a.isDirectory ? -1 : 1;
         return a.filename.compareTo(b.filename);
       });
       items = list;
     } on TimeoutException {
-      sftp?.close();
-      sftp = null; // next refresh opens a new SFTP channel
       error = 'Server theke 30 second e kono sara nei. Refresh chapun.';
     } catch (e) {
       error = '$e';
@@ -278,31 +335,19 @@ class _FilesState extends State<FilesTab> {
     if (mounted) setState(() => busy = false);
   }
 
-  Future<Uint8List> read(String name, int total) async {
-    final f = await sftp!.open(join(name)).timeout(wait);
-    try {
-      final data = BytesBuilder(copy: false);
-      await for (final chunk in f.read().timeout(wait)) {
-        data.add(chunk);
-        if (mounted) {
-          setState(() => progress = '$name: ${size(data.length)} / ${size(total)}');
-        }
-      }
-      return data.takeBytes();
-    } finally {
-      unawaited(f.close().catchError((_) {}));
-    }
-  }
+  Future<Uint8List> read(String name, int total) =>
+      sh(widget.client, 'cat ${quote(join(name))}', onData: (n) {
+        if (mounted) setState(() => progress = '$name: ${size(n)} / ${size(total)}');
+      });
 
+  // Upload to a temp file first; replace the target only if every byte arrived.
   Future<void> write(String name, Uint8List bytes) async {
-    final f = await sftp!
-        .open(join(name), mode: SftpFileOpenMode.create | SftpFileOpenMode.truncate | SftpFileOpenMode.write)
-        .timeout(wait);
-    try {
-      await f.writeBytes(bytes);
-    } finally {
-      await f.close();
-    }
+    final target = quote(join(name)), temp = quote(join('$name.sshapp_tmp'));
+    await sh(
+        widget.client,
+        'cat > $temp && [ \$(wc -c < $temp) -eq ${bytes.length} ] && cat $temp > $target; '
+        'r=\$?; rm -f $temp; exit \$r',
+        input: bytes);
   }
 
   Future<void> download(String name, int total) => run(() async {
@@ -370,7 +415,7 @@ class _FilesState extends State<FilesTab> {
               ],
             ));
     if (ok == true && name.text.trim().isNotEmpty) {
-      await run(() => sftp!.mkdir(join(name.text.trim())));
+      await run(() => sh(widget.client, 'mkdir ${quote(join(name.text.trim()))}'));
     }
   }
 
@@ -431,27 +476,26 @@ class _FilesState extends State<FilesTab> {
           child: ListView(children: [
             for (final f in items)
               ListTile(
-                leading: Icon(f.attr.isDirectory ? Icons.folder : iconFor(f.filename),
-                    color: f.attr.isDirectory ? Colors.amber : Colors.teal.shade200),
+                leading: Icon(f.isDirectory ? Icons.folder : iconFor(f.filename),
+                    color: f.isDirectory ? Colors.amber : Colors.teal.shade200),
                 title: Text(f.filename),
-                subtitle: f.attr.isDirectory ? null : Text(size(f.attr.size ?? 0)),
+                subtitle: f.isDirectory ? null : Text(size(f.size)),
                 onTap: busy
                     ? null
                     : () {
-                        if (f.attr.isDirectory) {
+                        if (f.isDirectory) {
                           path = join(f.filename);
                           run(() async {});
                         } else {
-                          choose(f.filename, f.attr.size ?? 0);
+                          choose(f.filename, f.size);
                         }
                       },
                 onLongPress: busy
                     ? null
                     : () async {
                         if (!await confirm('Delete ${f.filename}?')) return;
-                        await run(() => f.attr.isDirectory
-                            ? sftp!.rmdir(join(f.filename))
-                            : sftp!.remove(join(f.filename)));
+                        await run(() => sh(widget.client,
+                            '${f.isDirectory ? 'rmdir' : 'rm -f'} ${quote(join(f.filename))}'));
                       },
               ),
           ]),
